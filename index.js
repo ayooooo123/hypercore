@@ -88,6 +88,7 @@ class Hypercore extends EventEmitter {
     this.preload = null
     this.closing = null
     this.opening = null
+    this.orphaned = false
 
     this._readonly = opts.writable === false
     this._preappend = preappend.bind(this)
@@ -243,6 +244,10 @@ class Hypercore extends EventEmitter {
     }
     if (opts.checkout !== undefined && !opts.name && !opts.atom) {
       throw ASSERTION('Checkouts are only supported on atoms or named sessions', this.discoveryKey)
+    }
+    if (this.weak === true && opts.weak !== undefined && !opts.weak) {
+      // a weak session does not keep the core open, so it cannot hand out one that does
+      throw ASSERTION('Cannot make a strong session on a weak session', this.discoveryKey)
     }
 
     const wait = opts.wait === false ? false : this.wait
@@ -551,15 +556,16 @@ class Hypercore extends EventEmitter {
     this.state.removeSession(this)
     this._removeSession()
 
-    this.readable = false
-    this.writable = false
-    this.opened = false
-
     const gc = []
     for (const ext of this.extensions.values()) {
       if (ext.session === this) gc.push(ext)
     }
     for (const ext of gc) ext.destroy()
+
+    this.readable = false
+    this.writable = false
+    // needs to be below extension gc as `.peers` gates on `.opened`
+    this.opened = false
 
     this.core.replicator.findingPeers -= this._findingPeers
     this.core.replicator.clearRequests(this.activeRequests, error)
@@ -734,7 +740,7 @@ class Hypercore extends EventEmitter {
 
     if (this.weak === false) {
       this.core.activeSessions--
-      core.activeSessions++
+      if (core.activeSessions++ === 0) core.orphaned = false
     }
 
     if (this._monitorIndex >= 0) {

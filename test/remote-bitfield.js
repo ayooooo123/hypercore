@@ -1,7 +1,7 @@
 const test = require('brittle')
 const b4a = require('b4a')
 const RemoteBitfield = require('../lib/remote-bitfield')
-const { create, replicate } = require('./helpers')
+const { create, replicate, eventFlush } = require('./helpers')
 
 test('remote bitfield - findFirst', function (t) {
   const b = new RemoteBitfield()
@@ -17,6 +17,15 @@ test('remote bitfield - set range on page boundary', function (t) {
   b.setRange(2032, 2058, true)
 
   t.is(b.findFirst(true, 2048), 2048)
+})
+
+test('remote bitfield - findFirst(false) past the last page never returns less than the position', function (t) {
+  const b = new RemoteBitfield()
+
+  b.set(10, true) // only the first page exists
+
+  t.is(b.findFirst(false, 100000), 100000)
+  t.is(b.firstUnset(40000), 40000)
 })
 
 test('remote bitfield - set range to false', function (t) {
@@ -113,6 +122,69 @@ test('remote congituous length consistency (remote-bitfield findFirst edge case)
     true,
     'invariant holds: remoteContiguousLength at least _remoteContiguousLength'
   )
+})
+
+test('bitfield extends remote contiguous length', async function (t) {
+  const a = await create(t)
+  const b = await create(t, a.key)
+
+  await a.append(new Array(35).fill('a'))
+
+  replicate(a, b, t)
+  await b.download({ start: 0, end: 35 }).done()
+
+  const peer = getPeer(b, a)
+
+  peer.onbitfield({ start: 32, bitfield: new Uint32Array([0b111]) })
+  t.is(peer._remoteContiguousLength, 35)
+
+  const tx = peer.stats.wireRange.tx
+  peer.broadcastRange(0, 35, false)
+  t.is(peer.stats.wireRange.tx, tx, 'range not sent')
+})
+
+test('ranges extend remote contiguous length', async function (t) {
+  const a = await create(t)
+  const b = await create(t, a.key)
+
+  replicate(a, b, t)
+  await eventFlush()
+
+  const peer = getPeer(b, a)
+
+  await peer.onrange({ drop: false, start: 1, length: 1023 })
+  await peer.onrange({ drop: false, start: 0, length: 1 })
+
+  t.is(peer._remoteContiguousLength, 1024)
+  t.is(b.core.header.hints.remoteContiguousLength, 1)
+
+  await peer.onrange({ drop: false, start: 0, length: 1024 })
+
+  t.is(b.core.header.hints.remoteContiguousLength, 1024)
+
+  await peer.onrange({ drop: false, start: 2048, length: 1024 })
+  await peer.onrange({ drop: false, start: 1024, length: 1024 })
+
+  t.is(peer._remoteContiguousLength, 3072)
+})
+
+test('remote contiguous length past the last bitfield page', async function (t) {
+  const a = await create(t)
+  const b = await create(t, a.key)
+
+  replicate(a, b, t)
+  await eventFlush()
+
+  const peer = getPeer(b, a)
+
+  await peer.onrange({ drop: false, start: 5, length: 1 })
+  await peer.onrange({ drop: false, start: 0, length: 100000 })
+
+  t.is(peer._remoteContiguousLength, 100000)
+
+  peer.onbitfield({ start: 2 ** 21, bitfield: new Uint32Array([1]) })
+
+  t.is(peer._remoteContiguousLength, 100000)
 })
 
 test('bitfield messages sent on cache miss', async function (t) {
